@@ -34,6 +34,9 @@ jobs:
             if (c.projectId !== "pp-logistics") throw new Error("wrong project");
             require("fs").writeFileSync(".env.production.local", out.join("\n") + "\n");
           '
+      - name: Is the custom domain working?
+        run: |
+          curl -sS -m 20 -o /dev/null -w 'ppl.sanwin.asia HTTP %{http_code}\n' https://ppl.sanwin.asia/ || echo "ppl.sanwin.asia is not reachable"
       - run: npm ci
       - run: npm run test-order-edit
       - run: npm run build
@@ -59,29 +62,3 @@ jobs:
             echo "::error::Live publishing needs the main branch and LIVE typed in the box."
             exit 1
           fi
-  # One-time safety check: is the live site the same code as main?
-  compare-live:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: |
-          curl -fsS https://pp-logistics.web.app/__/firebase/init.json -o /tmp/init.json
-          node -e 'const c=require("/tmp/init.json");console.log(["API_KEY=apiKey","AUTH_DOMAIN=authDomain","PROJECT_ID=projectId","STORAGE_BUCKET=storageBucket","MESSAGING_SENDER_ID=messagingSenderId","APP_ID=appId"].map(x=>{const[k,v]=x.split("=");return`VITE_FIREBASE_${k}=${c[v]}`}).join("\n"))' > .env.production.local
-          npm ci --silent && npm run build > /dev/null
-          curl -fsS https://pp-logistics.web.app/ -o /tmp/live.html
-          js() { grep -oE '/assets/[^"]+\.(js|css)' "$1" | sort -u; }
-          echo "MAIN:"; js dist/index.html; echo "LIVE:"; js /tmp/live.html
-          curl -fsSI https://pp-logistics.web.app/ | grep -i last-modified || true
-          M=$(js dist/index.html | grep js$ | head -1); L=$(js /tmp/live.html | grep js$ | head -1)
-          curl -fsS "https://pp-logistics.web.app$L" -o /tmp/live.js; wc -c "dist$M" /tmp/live.js
-          strs() { grep -oE '"[^"\\]{12,120}"|`[^`\\]{12,120}`' "$1" | sort -u; }
-          echo "ONLY IN LIVE:"; comm -13 <(strs "dist$M") <(strs /tmp/live.js) | grep -v AIza | head -40
-          echo "ONLY IN MAIN:"; comm -23 <(strs "dist$M") <(strs /tmp/live.js) | grep -v AIza | head -40

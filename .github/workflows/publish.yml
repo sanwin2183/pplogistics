@@ -1,0 +1,87 @@
+name: Publish
+# Website only. Never deploys functions, database rules or storage rules.
+#   push to feat/edit-orders -> private preview link (live site untouched)
+#   "Run workflow" on main   -> live site
+on:
+  push:
+    branches: [feat/edit-orders]
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type LIVE to publish to the live site
+        required: true
+permissions:
+  contents: read
+concurrency: publish
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Read the web app settings from the live site
+        # Public values: every visitor's browser already downloads them.
+        run: |
+          curl -fsS https://pp-logistics.web.app/__/firebase/init.json -o /tmp/init.json
+          node -e '
+            const c = JSON.parse(require("fs").readFileSync("/tmp/init.json", "utf8"));
+            const m = { API_KEY: "apiKey", AUTH_DOMAIN: "authDomain", PROJECT_ID: "projectId", STORAGE_BUCKET: "storageBucket", MESSAGING_SENDER_ID: "messagingSenderId", APP_ID: "appId" };
+            const out = Object.entries(m).map(([k, v]) => { if (!c[v]) throw new Error("missing " + v); return `VITE_FIREBASE_${k}=${c[v]}`; });
+            if (c.projectId !== "pp-logistics") throw new Error("wrong project");
+            require("fs").writeFileSync(".env.production.local", out.join("\n") + "\n");
+          '
+      - run: npm ci
+      - run: npm run test-order-edit
+      - run: npm run build
+      - name: Publish
+        env:
+          KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::notice::Built OK. Nothing published: the FIREBASE_SERVICE_ACCOUNT secret is not set yet."
+            exit 0
+          fi
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/key.json"
+          trap 'rm -f "$GOOGLE_APPLICATION_CREDENTIALS"' EXIT
+          printf '%s' "$KEY" > "$GOOGLE_APPLICATION_CREDENTIALS"
+          if [ "$EVENT" = push ]; then
+            npx --yes firebase-tools@14 hosting:channel:deploy edit-orders --expires 7d --project pp-logistics --non-interactive
+          elif [ "$REF" = refs/heads/main ] && [ "$CONFIRM" = LIVE ]; then
+            npx --yes firebase-tools@14 deploy --only hosting --project pp-logistics --non-interactive
+          else
+            echo "::error::Live publishing needs the main branch and LIVE typed in the box."
+            exit 1
+          fi
+  # One-time safety check: is the live site the same code as main?
+  compare-live:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: |
+          curl -fsS https://pp-logistics.web.app/__/firebase/init.json -o /tmp/init.json
+          node -e 'const c=require("/tmp/init.json");console.log(["API_KEY=apiKey","AUTH_DOMAIN=authDomain","PROJECT_ID=projectId","STORAGE_BUCKET=storageBucket","MESSAGING_SENDER_ID=messagingSenderId","APP_ID=appId"].map(x=>{const[k,v]=x.split("=");return`VITE_FIREBASE_${k}=${c[v]}`}).join("\n"))' > .env.production.local
+          npm ci --silent && npm run build > /dev/null
+          curl -fsS https://pp-logistics.web.app/ -o /tmp/live.html
+          js() { grep -oE '/assets/[^"]+\.(js|css)' "$1" | sort -u; }
+          echo "MAIN:"; js dist/index.html; echo "LIVE:"; js /tmp/live.html
+          curl -fsSI https://pp-logistics.web.app/ | grep -i last-modified || true
+          M=$(js dist/index.html | grep js$ | head -1); L=$(js /tmp/live.html | grep js$ | head -1)
+          curl -fsS "https://pp-logistics.web.app$L" -o /tmp/live.js; wc -c "dist$M" /tmp/live.js
+          strs() { grep -oE '"[^"\\]{12,120}"|`[^`\\]{12,120}`' "$1" | sort -u; }
+          echo "ONLY IN LIVE:"; comm -13 <(strs "dist$M") <(strs /tmp/live.js) | grep -v AIza | head -40
+          echo "ONLY IN MAIN:"; comm -23 <(strs "dist$M") <(strs /tmp/live.js) | grep -v AIza | head -40

@@ -14,6 +14,7 @@
     "seed-sample": "tsx scripts/seedSample.ts",
     "tracking-links": "tsx scripts/printTrackingLinks.ts",
     "recompute-rollups": "tsx scripts/recomputeRollups.ts",
+    "test-order-edit": "tsx scripts/testOrderEdit.ts",
     "test-read": "tsx scripts/testRead.ts",
     "test-client-read": "tsx scripts/testClientRead.ts",
     "diagnose-flyer-orders": "tsx scripts/diagnoseFlyerOrders.ts",

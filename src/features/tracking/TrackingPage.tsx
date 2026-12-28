@@ -56,6 +56,33 @@ export function TrackingPage() {
     };
   }, [slug]);
 
+  // Orders can be edited after the link is sent, so pick up changes when the
+  // customer comes back to the page. Silent: no spinner, and a failed refresh
+  // keeps what is already on screen.
+  useEffect(() => {
+    if (!slug) return;
+    let cancelled = false;
+    let last = Date.now();
+    const refresh = () => {
+      if (document.visibilityState !== 'visible' || Date.now() - last < 15_000) return;
+      last = Date.now();
+      httpsCallable<{ slug: string }, PublicOrder>(functions, 'getTrackingOrder')({ slug })
+        .then((res) => {
+          if (cancelled) return;
+          setOrder(res.data);
+          setError(null);
+        })
+        .catch(() => undefined);
+    };
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [slug]);
+
   if (loading) {
     return (
       <div className="flex min-h-svh items-center justify-center">

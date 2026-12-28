@@ -7,10 +7,12 @@ import {
   Check,
   ChevronRight,
   Image as ImageIcon,
+  Pencil,
   Phone,
   Plane,
   Trash2,
   AlertCircle,
+  X,
 } from 'lucide-react';
 import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { toast } from 'sonner';
@@ -20,6 +22,7 @@ import { Card, CardContent } from '../../components/ui/card';
 import { Separator } from '../../components/ui/separator';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../../components/ui/dialog';
 import { Textarea } from '../../components/ui/textarea';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../components/ui/select';
 import { Label } from '../../components/ui/label';
 import { Tabs, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { FullPageSpinner } from '../../components/Spinner';
@@ -28,13 +31,21 @@ import { MoneyDisplay } from '../../components/MoneyDisplay';
 import { fmtDate, fmtDateTime, fmtKg, fmtMoney } from '../../lib/formatters';
 import { trackingUrl } from '../../lib/tracking';
 import { storage } from '../../lib/firebase';
-import { nextOrderActionLabel, nextOrderStatus, ORDER_STATUS_LABELS, publicTimelineOverrides } from '../../lib/status';
-import { useOrder, useUpdateOrderStatus, useAddOrderPhoto, useDeleteOrder, useRejectPaymentProof } from './useOrders';
+import { nextOrderActionLabel, nextOrderStatus, ORDER_STATUSES, ORDER_STATUS_LABELS, publicTimelineOverrides } from '../../lib/status';
+import {
+  useOrder,
+  useUpdateOrderStatus,
+  useAddOrderPhoto,
+  useCorrectOrderStatus,
+  useDeleteOrder,
+  useRejectPaymentProof,
+  useRemoveOrderPhoto,
+} from './useOrders';
 import { useFlyer } from '../flyers/useFlyers';
 import { useSettings } from '../settings/useSettings';
 import { OrderStatusTimeline } from './OrderStatusTimeline';
 import { getFlyerPieceCount, getFlyerWeightKg } from './orderHelpers';
-import type { Order, OrderItem, FlyerAssignment, PaymentProof } from '../../types';
+import type { Order, OrderItem, OrderStatus, FlyerAssignment, PaymentProof } from '../../types';
 
 /**
  * Resolve a stored PaymentProof to a renderable image URL.
@@ -106,6 +117,11 @@ export function OrderDetailPage() {
   const reject = useRejectPaymentProof();
   const del = useDeleteOrder();
   const addPhoto = useAddOrderPhoto();
+  const removePhoto = useRemoveOrderPhoto();
+  const correctStatus = useCorrectOrderStatus();
+  const [photoToRemove, setPhotoToRemove] = useState<string | null>(null);
+  const [statusOpen, setStatusOpen] = useState(false);
+  const [statusTo, setStatusTo] = useState<OrderStatus | ''>('');
 
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectNote, setRejectNote] = useState('');
@@ -239,6 +255,29 @@ export function OrderDetailPage() {
     }
   }
 
+  async function confirmStatus() {
+    if (!order || !statusTo) return;
+    try {
+      await correctStatus.mutateAsync({ order, to: statusTo });
+      setStatusOpen(false);
+      setStatusTo('');
+      toast.success(`Status changed to ${ORDER_STATUS_LABELS[statusTo]}`);
+    } catch {
+      // mutation.onError already toasted.
+    }
+  }
+
+  async function confirmRemovePhoto() {
+    if (!order || !photoToRemove) return;
+    try {
+      await removePhoto.mutateAsync({ orderId: order.id, url: photoToRemove });
+      setPhotoToRemove(null);
+      toast.success('Photo removed');
+    } catch {
+      // mutation.onError already toasted.
+    }
+  }
+
   async function onPickPhoto(file: File) {
     if (!order) return;
     setUploading(true);
@@ -273,6 +312,9 @@ export function OrderDetailPage() {
             <div className="mt-1 text-xs text-muted-foreground">Created {fmtDateTime(order.createdAt)}</div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" onClick={() => navigate(`/orders/${order.id}/edit`)}>
+              <Pencil /> Edit
+            </Button>
             <Button variant="outline" size="sm" onClick={copyUrl}>
               <Copy /> Link
             </Button>
@@ -325,6 +367,12 @@ export function OrderDetailPage() {
             disabled={advance.isPending}
           >
             Mark as paid (external)
+          </Button>
+        )}
+
+        {order.status !== 'paid' && (
+          <Button variant="ghost" size="sm" className="mt-2 w-full" onClick={() => setStatusOpen(true)}>
+            Wrong status? Change it
           </Button>
         )}
 
@@ -649,9 +697,19 @@ export function OrderDetailPage() {
         ) : (
           <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
             {order.photos.map((url, i) => (
-              <a key={i} href={url} target="_blank" rel="noreferrer" className="aspect-square overflow-hidden rounded-md border border-border">
-                <img src={url} alt={`Photo ${i + 1}`} className="h-full w-full object-cover" />
-              </a>
+              <div key={url} className="relative aspect-square overflow-hidden rounded-md border border-border">
+                <a href={url} target="_blank" rel="noreferrer" className="block h-full w-full">
+                  <img src={url} alt={`Photo ${i + 1}`} className="h-full w-full object-cover" />
+                </a>
+                <button
+                  type="button"
+                  aria-label={`Remove photo ${i + 1}`}
+                  onClick={() => setPhotoToRemove(url)}
+                  className="absolute right-1 top-1 flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             ))}
           </div>
         )}
@@ -689,6 +747,50 @@ export function OrderDetailPage() {
           <DialogFooter>
             <Button variant="outline" onClick={() => setRejectOpen(false)}>Cancel</Button>
             <Button variant="destructive" onClick={rejectPayment} disabled={!rejectNote.trim()}>Reject</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Correct-status dialog */}
+      <Dialog open={statusOpen} onOpenChange={setStatusOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Change status</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              Now: {ORDER_STATUS_LABELS[order.status]}. The customer sees the new status on their tracking link.
+            </p>
+            <Select value={statusTo} onValueChange={(v) => setStatusTo(v as OrderStatus)}>
+              <SelectTrigger><SelectValue placeholder="Choose the correct status" /></SelectTrigger>
+              <SelectContent>
+                {ORDER_STATUSES.filter((s) => s !== 'paid' && s !== order.status).map((s) => (
+                  <SelectItem key={s} value={s}>{ORDER_STATUS_LABELS[s]}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setStatusOpen(false)}>Cancel</Button>
+            <Button onClick={confirmStatus} disabled={!statusTo || correctStatus.isPending}>Change status</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Remove-photo dialog */}
+      <Dialog open={!!photoToRemove} onOpenChange={(o) => !o && setPhotoToRemove(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Remove this photo?</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            It is deleted for good and disappears from the customer&apos;s tracking page.
+          </p>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPhotoToRemove(null)}>Cancel</Button>
+            <Button variant="destructive" onClick={confirmRemovePhoto} disabled={removePhoto.isPending}>
+              Remove photo
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

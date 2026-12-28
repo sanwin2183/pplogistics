@@ -427,7 +427,7 @@ export interface Expense {
 
 export interface ActivityEntry {
   id: string;
-  type: 'order_status' | 'order_created' | 'order_deleted' | 'payment_proof' | 'payout';
+  type: 'order_status' | 'order_created' | 'order_edited' | 'order_deleted' | 'payment_proof' | 'payout';
   orderId?: string;
   orderNumber?: string;
   customerName?: string;

@@ -454,11 +454,12 @@ Remove-Item $tmp.FullName
 | Bundle size 1.45 MB (417 KB gzip) | Low | Could code-split by route. Not blocking. |
 | Node 20 runtime deprecation | Med (deadline 2026-10-30) | Migrate `functions/package.json` engines + `firebase.json` runtime to `nodejs22` |
 | Dashboard kg-by-route chart shows "by status" instead | Cosmetic | Needs flyer join (Reports page does it right) |
-| Order editing post-creation | Intentional out-of-scope | Cancel + recreate. If you change this, also expose an "Edit" button and pre-fill the form. |
 | `firebase-functions` v6.1.1 → newer | Low | Has breaking changes; do during a maintenance window. |
 | iOS-style large title nav bar with scroll-collapse | Polish | Current header is fine but could be more native. |
 
 ## 19. Things that look weird but are intentional
+
+- **Orders are editable (`/orders/:id/edit`).** Money rules live in `orderEdit.ts`; run `npm run test-order-edit` after touching it, `useOrders.ts` or `orderHelpers.ts`. If nothing flyer-related changed, the saved flyer figures are kept verbatim (protects legacy orders). Any new flow that moves rollups must read the order inside its transaction, because the total on screen may be old. Never write an "edited" note to `statusHistory`: customers see it.
 
 - **No `import.meta.env.DEV` emulator wiring** — emulators are configured in `firebase.json` but the client doesn't `connectXxxEmulator()` automatically. Add it manually when you want offline dev.
 - **`getTrackingOrder` returns the payment-proof `uploadedAt` + `note` but NOT the image URL.** This is intentional — the proof image is admin-only. The tracking page shows "Payment received, awaiting confirmation" with a timestamp but no thumbnail.

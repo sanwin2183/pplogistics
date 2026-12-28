@@ -7,6 +7,7 @@ import {
   Timestamp,
   updateDoc,
   arrayUnion,
+  arrayRemove,
 } from 'firebase/firestore';
 import { ref as storageRef, listAll, deleteObject } from 'firebase/storage';
 import { toast } from 'sonner';
@@ -21,6 +22,9 @@ import type {
 } from '../../types';
 import { logActivity } from '../../lib/activity';
 import { newOrderNumber, newTrackingSlug } from '../../lib/tracking';
+import { ORDER_STATUS_LABELS } from '../../lib/status';
+import { fmtMoney } from '../../lib/formatters';
+import { kgByFlyer as sumKgByFlyer, moveCustomerRollup, tsMillis, type OrderEditInput } from './orderEdit';
 
 const KEY = ['orders'] as const;
 
@@ -36,6 +40,20 @@ export function useOrder(id: string | undefined) {
     queryKey: [...KEY, id],
     queryFn: () => fetchDoc<Order>('orders', id!),
     enabled: !!id,
+  });
+}
+
+/**
+ * The order as the edit form loads it: always read fresh, never from cache,
+ * and never swapped underneath the owner while they type.
+ */
+export function useOrderForEdit(id: string | undefined) {
+  return useQuery({
+    queryKey: [...KEY, id, 'edit'],
+    queryFn: () => fetchDoc<Order>('orders', id!),
+    enabled: !!id,
+    staleTime: Infinity,
+    gcTime: 0,
   });
 }
 
@@ -268,14 +286,23 @@ export function useUpdateOrderStatus() {
         // prevents accidental double-counting of totalSpent / outstandingBalance
         // if the mutation is ever invoked twice for an already-paid order.
         if (order.status !== 'paid') {
-          const cRef = doc(db, 'customers', order.customerId);
           await runTransaction(db, async (tx) => {
+            // Orders can be edited, so the total on this screen may be old
+            // (another tab or device). Move the SAVED amount.
+            const oSnap = await tx.get(ref);
+            if (!oSnap.exists()) throw new Error('This order no longer exists.');
+            const saved = oSnap.data() as Order;
+            if (saved.status === 'paid') return;
+            if (Math.abs(saved.totalAmount - order.totalAmount) > 0.005 || saved.customerId !== order.customerId) {
+              throw new Error('This order was edited. Reload the page and check the amount first.');
+            }
+            const cRef = doc(db, 'customers', saved.customerId);
             const cSnap = await tx.get(cRef);
             if (cSnap.exists()) {
               const d = cSnap.data();
               tx.update(cRef, {
-                totalSpent: (d.totalSpent ?? 0) + order.totalAmount,
-                outstandingBalance: Math.max(0, (d.outstandingBalance ?? 0) - order.totalAmount),
+                totalSpent: (d.totalSpent ?? 0) + saved.totalAmount,
+                outstandingBalance: Math.max(0, (d.outstandingBalance ?? 0) - saved.totalAmount),
               });
             }
           });
@@ -306,6 +333,171 @@ export function useUpdateOrderStatus() {
     // additionally try/catch around mutateAsync for context-specific UX.
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : 'Failed to update order status');
+    },
+  });
+}
+
+/**
+ * Save an edited order AND move every rollup it feeds, in one transaction.
+ *
+ * Reads the saved order inside the transaction and reverses THAT, so the
+ * result always equals deleting the old version and creating the new one.
+ * Refuses if the order changed since the form opened (status tap, customer
+ * payment proof, another device), rather than overwriting it.
+ *
+ * Never touches trackingSlug, orderNumber, status, statusHistory, photos or
+ * payment fields. statusHistory is also deliberately NOT given an "edited"
+ * entry: its notes are shown to customers. The audit trail is `activity`.
+ */
+export function useUpdateOrder() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ loaded, input }: { loaded: Order; input: OrderEditInput }) => {
+      const orderRef = doc(db, 'orders', loaded.id);
+
+      const saved = await runTransaction(db, async (tx) => {
+        // ---- reads ----
+        const oSnap = await tx.get(orderRef);
+        if (!oSnap.exists()) throw new Error('This order no longer exists.');
+        const saved = oSnap.data() as Order;
+        if (tsMillis(saved.updatedAt) !== tsMillis(loaded.updatedAt)) {
+          throw new Error('This order changed while you were editing. Go back, open it again and redo the edit.');
+        }
+
+        const customerIds = Array.from(new Set([saved.customerId, input.customerId]));
+        const oldKg = sumKgByFlyer(saved.flyerAssignments);
+        const newKg = sumKgByFlyer(input.flyerAssignments);
+        const flyerIds = Array.from(new Set([...oldKg.keys(), ...newKg.keys()]));
+        const [customerSnaps, flyerSnaps] = await Promise.all([
+          Promise.all(customerIds.map((id) => tx.get(doc(db, 'customers', id)))),
+          Promise.all(flyerIds.map((id) => tx.get(doc(db, 'flyers', id)))),
+        ]);
+
+        // ---- writes ----
+        // Name + phone come from the customer record itself when it exists.
+        const chosen = customerSnaps[customerIds.indexOf(input.customerId)];
+        const c = chosen.exists() ? chosen.data() : undefined;
+        tx.update(orderRef, {
+          ...input,
+          customerName: c?.name ?? input.customerName,
+          customerPhone: c?.phone ?? input.customerPhone,
+          updatedAt: serverTimestamp(),
+        });
+
+        const paid = saved.status === 'paid';
+        customerIds.forEach((id, i) => {
+          const snap = customerSnaps[i];
+          if (!snap.exists()) return;
+          tx.update(
+            snap.ref,
+            {
+              ...moveCustomerRollup(
+                snap.data(),
+                paid,
+                id === saved.customerId ? saved.totalAmount : null,
+                id === input.customerId ? input.totalAmount : null,
+              ),
+            },
+          );
+        });
+
+        flyerIds.forEach((id, i) => {
+          const snap = flyerSnaps[i];
+          const delta = (newKg.get(id) ?? 0) - (oldKg.get(id) ?? 0);
+          if (!snap.exists() || Math.abs(delta) < 1e-9) return;
+          tx.update(snap.ref, {
+            kgUsed: Math.max(0, ((snap.data().kgUsed as number | undefined) ?? 0) + delta),
+            updatedAt: serverTimestamp(),
+          });
+        });
+        return saved;
+      });
+
+      const totalNote =
+        Math.abs(saved.totalAmount - input.totalAmount) > 0.005
+          ? ` (${fmtMoney(saved.totalAmount)} → ${fmtMoney(input.totalAmount)})`
+          : '';
+      logActivity({
+        type: 'order_edited',
+        orderId: loaded.id,
+        orderNumber: loaded.orderNumber,
+        customerName: input.customerName,
+        message: `Order #${loaded.orderNumber} edited${totalNote}`,
+      });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: KEY });
+      qc.invalidateQueries({ queryKey: ['flyers'] });
+      qc.invalidateQueries({ queryKey: ['customers'] });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : 'Failed to save the order');
+    },
+  });
+}
+
+/**
+ * Put an unpaid order on a different step, for when a button was tapped by
+ * mistake. Never to or from 'paid': that moves money and has its own flow.
+ */
+export function useCorrectOrderStatus() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ order, to }: { order: Order; to: OrderStatus }) => {
+      const ref = doc(db, 'orders', order.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error('This order no longer exists.');
+        const saved = snap.data() as Order;
+        if (saved.status === 'paid' || to === 'paid') throw new Error("A paid order's status can't be changed.");
+        if (
+          (to === 'pending' || to === 'received') &&
+          saved.flyerAssignments.some((a) => a.paidOutAt)
+        ) {
+          throw new Error('A flyer was already paid for this order. Unmark that payout first.');
+        }
+        // No note: history notes are visible to the customer.
+        tx.update(ref, {
+          status: to,
+          statusHistory: arrayUnion({ status: to, timestamp: Timestamp.now() }),
+          updatedAt: serverTimestamp(),
+        });
+      });
+      logActivity({
+        type: 'order_status',
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        customerName: order.customerName,
+        message: `#${order.orderNumber} status corrected to ${ORDER_STATUS_LABELS[to]}`,
+      });
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: KEY }),
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : 'Failed to change the status');
+    },
+  });
+}
+
+export function useRemoveOrderPhoto() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ orderId, url }: { orderId: string; url: string }) => {
+      await updateDoc(doc(db, 'orders', orderId), {
+        photos: arrayRemove(url),
+        updatedAt: serverTimestamp(),
+      });
+      // Best effort: the photo is already off the order and tracking page.
+      try {
+        await deleteObject(storageRef(storage, url));
+      } catch (err) {
+        console.warn('[useRemoveOrderPhoto] file cleanup failed', err);
+      }
+    },
+    onSuccess: (_d, vars) => {
+      qc.invalidateQueries({ queryKey: [...KEY, vars.orderId] });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : 'Failed to remove the photo');
     },
   });
 }
@@ -362,11 +554,16 @@ export function useAddOrderPhoto() {
 export function useDeleteOrder() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (order: Order) => {
-      const orderRef = doc(db, 'orders', order.id);
+    mutationFn: async (shown: Order) => {
+      const orderRef = doc(db, 'orders', shown.id);
 
-      await runTransaction(db, async (tx) => {
-        // ---- Phase 1: reads (parallel) ----
+      const order = await runTransaction(db, async (tx) => {
+        // ---- Phase 1: reads ----
+        // Orders can be edited, so reverse what is SAVED, not what this
+        // screen loaded earlier.
+        const oSnap = await tx.get(orderRef);
+        if (!oSnap.exists()) throw new Error('This order was already deleted.');
+        const order = { ...(oSnap.data() as Order), id: shown.id };
         const cRef = doc(db, 'customers', order.customerId);
         // Dedupe — Firestore rejects two tx.get() calls on the same ref
         // within one transaction, which would fire if the same flyer
@@ -434,6 +631,7 @@ export function useDeleteOrder() {
         // 3c. Delete the order doc itself — last write so the rollup
         //     reversals share atomicity with the removal.
         tx.delete(orderRef);
+        return order;
       });
 
       // ---- Post-tx best-effort cleanup (NOT atomic) ----

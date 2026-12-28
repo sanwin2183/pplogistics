@@ -19,9 +19,23 @@ import { fmtKg, fmtMoney, toDate } from '../../lib/formatters';
 import { ROUTE_LABELS } from '../../lib/status';
 import { useCustomers } from '../customers/useCustomers';
 import { useCategories } from '../categories/useCategories';
-import { useUpcomingFlyers } from '../flyers/useFlyers';
+import { useFlyers, useUpcomingFlyers } from '../flyers/useFlyers';
 import { useSettings } from '../settings/useSettings';
-import { useCreateOrder } from './useOrders';
+import { useCreateOrder, useOrderForEdit, useUpdateOrder } from './useOrders';
+import {
+  buildOrderPayload,
+  editWarnings,
+  hasHalfPaidFlyer,
+  keepPaidOut,
+  keepSavedFlyerSide,
+  kgByFlyer,
+  orderToFormShape,
+  payoutKey,
+  type EditWarning,
+  type OrderEditInput,
+  type OrderFormValues,
+} from './orderEdit';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../../components/ui/dialog';
 import {
   calcAssignmentPayout,
   calcTotalFlyerWeight,
@@ -32,21 +46,8 @@ import {
 } from './orderHelpers';
 import { CustomerFormSheet } from '../customers/CustomerFormSheet';
 import { firstFieldError, type FieldErrorHit } from '../../lib/forms';
-import type { FlyerAssignment, FlyerSplit, OrderItem } from '../../types';
+import type { FlyerAssignment, FlyerSplit, Order, OrderItem } from '../../types';
 import dayjs from 'dayjs';
-
-/** Drop keys whose value is `undefined`. Firebase SDK v11 rejects
- *  writes that contain literal `undefined` field values (CLAUDE.md
- *  §10), and optional schema fields (pieceCount, ratePerPiece,
- *  flyerWeightKg, flyerPieceCount, flyerRatePerPiece) all land as
- *  undefined when not applicable to the current item. */
-function omitUndefined<T extends object>(o: T): T {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(o)) {
-    if (v !== undefined) out[k] = v;
-  }
-  return out as T;
-}
 
 // Field-named validation messages.
 //
@@ -166,16 +167,45 @@ const schema = z.object({
 
 type FormData = z.infer<typeof schema>;
 
+/** /orders/new and /orders/:id/edit share one form. */
 export function OrderFormPage() {
   const { id } = useParams<{ id: string }>();
+  return id ? <EditOrderForm key={id} id={id} /> : <OrderForm />;
+}
+
+/** Loads the order first, so the form starts filled in instead of being reset later. */
+function EditOrderForm({ id }: { id: string }) {
+  const { data: order, isLoading, error } = useOrderForEdit(id);
+  if (isLoading) return <FullPageSpinner />;
+  if (error || !order) {
+    return <p className="p-6 text-sm text-muted-foreground">Couldn&apos;t open this order. Go back and try again.</p>;
+  }
+  return <OrderForm order={order} />;
+}
+
+function OrderForm({ order }: { order?: Order }) {
   const navigate = useNavigate();
-  const isEdit = !!id;
 
   const { data: customers } = useCustomers();
   const { data: categories } = useCategories();
-  const { data: flyers } = useUpcomingFlyers();
+  const { data: upcomingFlyers } = useUpcomingFlyers();
+  const { data: allFlyers } = useFlyers();
   const { data: settings } = useSettings();
   const create = useCreateOrder();
+  const update = useUpdateOrder();
+
+  // Edit mode: what the form started with, and which flyers were on the order.
+  const [initial] = useState(() => (order ? orderToFormShape(order) : undefined));
+  const [pendingEdit, setPendingEdit] = useState<{ input: OrderEditInput; warnings: EditWarning[] } | null>(null);
+  const savedKg = useMemo(() => kgByFlyer(order?.flyerAssignments ?? []), [order]);
+  // Finished trips drop out of the upcoming list, but a flyer already on
+  // this order must stay selectable.
+  const flyers = useMemo(() => {
+    if (!order) return upcomingFlyers;
+    if (!upcomingFlyers || !allFlyers) return undefined;
+    const listed = new Set(upcomingFlyers.map((f) => f.id));
+    return [...upcomingFlyers, ...allFlyers.filter((f) => savedKg.has(f.id) && !listed.has(f.id))];
+  }, [order, upcomingFlyers, allFlyers, savedKg]);
 
   const [showNewCustomer, setShowNewCustomer] = useState(false);
 
@@ -215,7 +245,15 @@ export function OrderFormPage() {
     formState: { errors, isSubmitting },
   } = useForm<FormData>({
     resolver: zodResolver(schema),
-    defaultValues: {
+    defaultValues: order && initial ? {
+      customerId: order.customerId,
+      customerName: order.customerName,
+      customerPhone: order.customerPhone ?? '',
+      items: initial.items as FormData['items'],
+      flyerAssignments: initial.flyerAssignments as FormData['flyerAssignments'],
+      enabledMethodIds: order.paymentInstructions?.enabledMethodIds ?? [],
+      notes: order.notes ?? '',
+    } : {
       customerId: '',
       customerName: '',
       customerPhone: '',
@@ -259,10 +297,20 @@ export function OrderFormPage() {
   // item-split quantity changed, because it reads through the
   // flyerId-scoped accessors. Profit preview + the per-assignment Payout
   // line both use this; the canonical values are recomputed at submit.
-  const totalPayout = watchedAssignments.reduce(
+  const livePayoutTotal = watchedAssignments.reduce(
     (s, a) => s + calcAssignmentPayout(a as FlyerAssignment, watchedItems as OrderItem[]),
     0,
   );
+  // Nothing flyer-related changed yet: show the saved payout, which is also
+  // what will be kept on save.
+  const flyerSideUntouched = (form: { items: unknown; flyerAssignments: unknown }) =>
+    !!initial &&
+    payoutKey({ items: form.items as OrderItem[], flyerAssignments: form.flyerAssignments as FlyerAssignment[] }) ===
+      payoutKey(initial);
+  const totalPayout =
+    order && flyerSideUntouched({ items: watchedItems, flyerAssignments: watchedAssignments })
+      ? order.totalPayout
+      : livePayoutTotal;
   const profit = totalAmount - totalPayout;
 
   // Keep item.flyerSplits in sync with the picked-flyer set. Multi-flyer:
@@ -321,14 +369,17 @@ export function OrderFormPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [multiFlyer, flyerIdsKey, itemModesKey, watchedItems.length]);
 
-  if (isEdit) {
-    // Editing an existing order is intentionally out of scope (orders are mostly write-once
-    // post-creation; status changes happen via the detail page actions).
-    return (
-      <div className="p-6 text-sm text-muted-foreground">
-        Editing an order isn't supported — cancel and re-create if needed.
-      </div>
-    );
+  async function saveEdit(input: OrderEditInput) {
+    if (!order) return;
+    try {
+      await update.mutateAsync({ loaded: order, input });
+      setPendingEdit(null);
+      toast.success('Order updated');
+      navigate(`/orders/${order.id}`, { replace: true });
+    } catch {
+      // useUpdateOrder.onError already toasted; keep the form as typed.
+      setPendingEdit(null);
+    }
   }
 
   if (!customers || !categories || !flyers || !settings) return <FullPageSpinner />;
@@ -336,130 +387,25 @@ export function OrderFormPage() {
   const onSubmit = handleSubmit(
     async (data) => {
       try {
-        // ── Materialize per-item per-flyer splits (the canonical
-        //    flyer-side allocation) and recompute every denorm from them. ──
-        // Picked (non-empty, distinct) flyer ids decide single vs multi.
-        const submitFlyerIds: string[] = [];
-        {
-          const seen = new Set<string>();
-          for (const a of data.flyerAssignments) {
-            if (a.flyerId && !seen.has(a.flyerId)) {
-              seen.add(a.flyerId);
-              submitFlyerIds.push(a.flyerId);
-            }
+        const payload = buildOrderPayload(data as OrderFormValues);
+        if (order) {
+          const untouched = flyerSideUntouched(data);
+          if (!untouched && hasHalfPaidFlyer(order)) {
+            toast.error('One flyer is on this order twice and only half paid. Mark that trip fully paid or unpaid first.');
+            return;
           }
+          const input: OrderEditInput = untouched
+            ? keepSavedFlyerSide({ ...payload, notes: data.notes ?? '' }, order)
+            : {
+                ...payload,
+                flyerAssignments: keepPaidOut(payload.flyerAssignments, order),
+                notes: data.notes ?? '',
+              };
+          const warnings = editWarnings(order, input);
+          if (warnings.length) setPendingEdit({ input, warnings });
+          else await saveEdit(input);
+          return;
         }
-        const submitMulti = submitFlyerIds.length >= 2;
-
-        // Build the PERSISTED item shape: resolve flyerSplits to concrete
-        // numbers and DROP the transient single-flyer holders
-        // (flyerWeightKg / flyerPieceCount are never written on new orders;
-        // they're legacy read-only fallback only).
-        const materializedItems: OrderItem[] = (data.items as OrderItem[]).map((it) => {
-          const isPiece = (it.pricingMode ?? 'per_kg') === 'per_piece';
-          let flyerSplits: FlyerSplit[] | undefined;
-          if (submitFlyerIds.length === 0) {
-            flyerSplits = undefined; // no carrier yet → no payout basis
-          } else if (!submitMulti) {
-            // Single flyer: resolve the holder (blank ⇒ customer qty) so
-            // the single-flyer path feels identical to today.
-            const fid = submitFlyerIds[0];
-            flyerSplits = isPiece
-              ? [
-                  {
-                    flyerId: fid,
-                    pieceCount: it.flyerPieceCount ?? it.pieceCount ?? 0,
-                    // Single-flyer per-piece rate lives in the legacy holder;
-                    // materialize it into the split so the canonical rate is
-                    // on flyerSplits[].ratePerPiece for all new orders.
-                    ratePerPiece: Number(it.flyerRatePerPiece) || 0,
-                  },
-                ]
-              : [{ flyerId: fid, weightKg: it.flyerWeightKg ?? it.weightKg ?? 0 }];
-          } else {
-            // Multi flyer: one concrete entry per picked flyer (blank ⇒ 0,
-            // independent of customer qty — no sum-to-customer check). Each
-            // per-piece entry carries THIS FLYER'S ratePerPiece from the grid
-            // (falling back to the legacy item rate if never set per-flyer).
-            const byId = new Map((it.flyerSplits ?? []).map((s) => [s.flyerId, s]));
-            flyerSplits = submitFlyerIds.map((fid) => {
-              const ex = byId.get(fid);
-              return isPiece
-                ? {
-                    flyerId: fid,
-                    pieceCount: Number(ex?.pieceCount) || 0,
-                    ratePerPiece: Number(ex?.ratePerPiece ?? it.flyerRatePerPiece) || 0,
-                  }
-                : { flyerId: fid, weightKg: Number(ex?.weightKg) || 0 };
-            });
-          }
-          // Per-piece items now carry the rate per-flyer on flyerSplits, so
-          // multi-flyer orders DON'T write the deprecated order-global
-          // item.flyerRatePerPiece (kept only as the single-flyer / legacy
-          // fallback). Per-kg items never have it.
-          const legacyPieceRate = isPiece && !submitMulti ? it.flyerRatePerPiece : undefined;
-          return {
-            description: it.description,
-            categoryId: it.categoryId,
-            categoryName: it.categoryName,
-            pricingMode: it.pricingMode ?? 'per_kg',
-            weightKg: it.weightKg,
-            ratePerKg: it.ratePerKg,
-            pieceCount: it.pieceCount,
-            ratePerPiece: it.ratePerPiece,
-            flyerRatePerPiece: legacyPieceRate,
-            flyerSplits,
-            subtotal: it.subtotal,
-          } as OrderItem;
-        });
-
-        // Customer category set — prune rates whose category left the order.
-        const validCategoryIds = new Set(
-          groupItemsByCategory(materializedItems).map((g) => g.categoryId),
-        );
-
-        // Per-assignment denorm — flyerWeightKg AND payoutAmount are both
-        // computed over the SAME materialized items + same flyerId (#2
-        // hazard: the capacity basis and the payout basis can never
-        // drift apart). calcAssignmentPayout reads assignment.flyerId
-        // internally; calcTotalFlyerWeight is the matching per-flyer sum.
-        const finalAssignments = data.flyerAssignments.map((a) => {
-          const pruned = (a.categoryRates ?? []).filter((cr) => validCategoryIds.has(cr.categoryId));
-          const forCalc = { ...a, categoryRates: pruned } as FlyerAssignment;
-          return {
-            ...a,
-            categoryRates: pruned,
-            // weightKg stays the CUSTOMER total (billed display +
-            // revenueByRoute basis). flyerWeightKg is THIS FLYER'S portion.
-            weightKg: totalWeight,
-            flyerWeightKg: calcTotalFlyerWeight(materializedItems, a.flyerId),
-            payoutAmount: +calcAssignmentPayout(forCalc, materializedItems).toFixed(2),
-          };
-        });
-        const recomputedTotalPayout = finalAssignments.reduce((s, a) => s + a.payoutAmount, 0);
-        const recomputedProfit = totalAmount - recomputedTotalPayout;
-
-        // Strip undefined optional fields per item/assignment before
-        // write — Firebase SDK v11 rejects literal undefined values
-        // (CLAUDE.md §10). flyerSplits entries are concrete numbers; the
-        // transient single-flyer holders are already gone from the
-        // materialized shape (never persisted).
-        const cleanedItems = materializedItems.map((it) => omitUndefined(it));
-        const cleanedAssignments = finalAssignments.map((a) => omitUndefined(a));
-
-        const payload = {
-          customerId: data.customerId,
-          customerName: data.customerName,
-          customerPhone: data.customerPhone,
-          items: cleanedItems,
-          totalWeightKg: totalWeight,
-          totalAmount,
-          flyerAssignments: cleanedAssignments,
-          totalPayout: recomputedTotalPayout,
-          profit: recomputedProfit,
-          paymentInstructions: { enabledMethodIds: data.enabledMethodIds },
-          notes: data.notes,
-        };
         const { id: newId } = await create.mutateAsync(payload);
         toast.success('Order created');
         navigate(`/orders/${newId}`);
@@ -558,9 +504,15 @@ export function OrderFormPage() {
         <Button variant="ghost" size="icon-sm" onClick={() => navigate(-1)} aria-label="Back">
           <ArrowLeft />
         </Button>
-        <h1 className="text-xl font-semibold tracking-tight">New order</h1>
+        <h1 className="text-xl font-semibold tracking-tight">
+          {order ? `Edit #${order.orderNumber}` : 'New order'}
+        </h1>
       </div>
-      <p className="-mt-3 text-xs text-muted-foreground">Customer → items → assign flyers → save.</p>
+      <p className="-mt-3 text-xs text-muted-foreground">
+        {order
+          ? 'The tracking link stays the same and shows the changes.'
+          : 'Customer → items → assign flyers → save.'}
+      </p>
 
       <form onSubmit={onSubmit} className="space-y-6">
         {/* --- 1. Customer --- */}
@@ -572,7 +524,11 @@ export function OrderFormPage() {
             </Button>
           </div>
           <CustomerPicker
-            customers={customers}
+            customers={
+              order && !customers.some((c) => c.id === order.customerId)
+                ? [{ id: order.customerId, name: order.customerName, phone: order.customerPhone ?? '', type: '' }, ...customers]
+                : customers
+            }
             value={watch('customerId')}
             onSelect={(c) => {
               setValue('customerId', c.id);
@@ -632,6 +588,7 @@ export function OrderFormPage() {
               // dropdown. Not an error — soft hint so glancing down a
               // multi-row order surfaces "Other" rows for review.
               const isUntouchedOther =
+                !order &&
                 !!defaultCategory &&
                 item?.categoryId === defaultCategory.id &&
                 !touchedCategoryRows.has(field.id);
@@ -716,6 +673,10 @@ export function OrderFormPage() {
                                   {c.name} <span className="ml-2 text-muted-foreground">{fmtMoney(c.defaultRatePerKg)}/kg</span>
                                 </SelectItem>
                               ))}
+                              {/* Category was deleted: keep showing the saved name. */}
+                              {item?.categoryId && !categories.some((c) => c.id === item.categoryId) && (
+                                <SelectItem value={item.categoryId}>{item.categoryName || 'Deleted category'}</SelectItem>
+                              )}
                             </SelectContent>
                           </Select>
                         )}
@@ -1051,7 +1012,9 @@ export function OrderFormPage() {
             {assignments.fields.map((field, i) => {
               const a = watchedAssignments[i];
               const flyer = flyers.find((f) => f.id === a?.flyerId);
-              const flyerRemaining = flyer ? flyer.kgAvailable - flyer.kgUsed : 0;
+              const flyerRemaining = flyer
+                ? flyer.kgAvailable - flyer.kgUsed + (savedKg.get(flyer.id) ?? 0)
+                : 0;
               const assignmentError = errors.flyerAssignments?.[i];
               const flyerInvalid =
                 !!assignmentError && !Array.isArray(assignmentError) && !!assignmentError.flyerId;
@@ -1165,9 +1128,13 @@ export function OrderFormPage() {
                             <SelectContent>
                               {flyers.map((fl) => (
                                 <SelectItem key={fl.id} value={fl.id}>
-                                  {fl.name} · {ROUTE_LABELS[fl.route]} · {dayjs(toDate(fl.flightDate)).format('D MMM')} · {(fl.kgAvailable - fl.kgUsed).toFixed(1)}kg left
+                                  {fl.name} · {ROUTE_LABELS[fl.route]} · {dayjs(toDate(fl.flightDate)).format('D MMM')} · {(fl.kgAvailable - fl.kgUsed + (savedKg.get(fl.id) ?? 0)).toFixed(1)}kg left
                                 </SelectItem>
                               ))}
+                              {/* Flyer record was deleted: keep showing the name. */}
+                              {a?.flyerId && !flyer && (
+                                <SelectItem value={a.flyerId}>{a.flyerName || 'Deleted flyer'}</SelectItem>
+                              )}
                             </SelectContent>
                           </Select>
                         )}
@@ -1388,11 +1355,36 @@ export function OrderFormPage() {
               {fmtKg(totalWeight)} · <span className="font-semibold text-foreground">{fmtMoney(totalAmount)}</span>
             </div>
             <Button type="submit" disabled={isSubmitting}>
-              {isSubmitting ? 'Saving…' : 'Create order'}
+              {isSubmitting ? 'Saving…' : order ? 'Save changes' : 'Create order'}
             </Button>
           </div>
         </div>
       </form>
+
+      <Dialog open={!!pendingEdit} onOpenChange={(o) => !o && setPendingEdit(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Check before saving</DialogTitle>
+          </DialogHeader>
+          <ul className="space-y-2 text-sm">
+            {pendingEdit?.warnings.map((w, i) => (
+              <li key={i} className="rounded-lg border border-border bg-muted/40 p-3">
+                {warningText(w)}
+              </li>
+            ))}
+          </ul>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setPendingEdit(null)}>Keep editing</Button>
+            <Button
+              type="button"
+              disabled={update.isPending}
+              onClick={() => pendingEdit && saveEdit(pendingEdit.input)}
+            >
+              {update.isPending ? 'Saving…' : 'Save anyway'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <CustomerFormSheet
         open={showNewCustomer}
@@ -1401,11 +1393,27 @@ export function OrderFormPage() {
         onCreated={(id, name) => {
           setValue('customerId', id);
           setValue('customerName', name);
+          // Don't leave the previous customer's phone on the order. The
+          // edit transaction fills in the real one from the customer record.
+          if (order) setValue('customerPhone', '');
           setShowNewCustomer(false);
         }}
       />
     </div>
   );
+}
+
+function warningText(w: EditWarning): string {
+  switch (w.kind) {
+    case 'paid_total':
+      return `This order is already paid. The total changes from ${fmtMoney(w.from)} to ${fmtMoney(w.to)}, and the receipt will show the new amount.`;
+    case 'proof_total':
+      return `The customer already sent a payment proof. The total changes from ${fmtMoney(w.from)} to ${fmtMoney(w.to)}.`;
+    case 'flyer_paid':
+      return `${w.flyerName} was already paid ${fmtMoney(w.from)}. Their pay for this order becomes ${fmtMoney(w.to)} and stays marked as paid.`;
+    case 'flyer_removed':
+      return `${w.flyerName} was already paid ${fmtMoney(w.from)}. Removing them erases that payout from this order.`;
+  }
 }
 
 function Row({ label, value, strong }: { label: string; value: React.ReactNode; strong?: boolean }) {

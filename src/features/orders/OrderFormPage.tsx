@@ -1195,7 +1195,13 @@ function OrderForm({ order }: { order?: Order }) {
                               >
                                 <div className="min-w-0">
                                   <div className="truncate text-sm font-medium">{row.categoryName}</div>
-                                  <div className="text-xs text-muted-foreground">{fmtKg(row.weightKg)}</div>
+                                  <div className="text-xs text-muted-foreground">
+                                    {fmtKg(row.weightKg)}
+                                    {/* e.g. an item in a new category was added after the flyer was picked */}
+                                    {!rate && row.weightKg > 0 && (
+                                      <span className="text-destructive"> · no flyer rate yet</span>
+                                    )}
+                                  </div>
                                 </div>
                                 <Input
                                   type="number"

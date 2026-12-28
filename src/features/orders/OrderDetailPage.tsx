@@ -537,7 +537,12 @@ export function OrderDetailPage() {
           (the common case), the row collapses to a single value so the
           UI doesn't churn for orders without overrides. */}
       <section>
-        <h2 className="mb-3 h-eyebrow">Items</h2>
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="h-eyebrow">Items</h2>
+          <Button variant="outline" size="sm" onClick={() => navigate(`/orders/${order.id}/edit`)}>
+            <Pencil /> Add / edit items
+          </Button>
+        </div>
         <Card>
           <CardContent className="p-0 divide-y divide-border">
             {order.items.map((it, i) => (

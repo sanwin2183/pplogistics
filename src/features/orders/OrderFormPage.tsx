@@ -44,6 +44,7 @@ import {
   groupItemsByCategory,
   groupItemsByCategoryFlyerKg,
 } from './orderHelpers';
+import { CategoriesPage } from '../categories/CategoriesPage';
 import { CustomerFormSheet } from '../customers/CustomerFormSheet';
 import { firstFieldError, type FieldErrorHit } from '../../lib/forms';
 import type { FlyerAssignment, FlyerSplit, Order, OrderItem } from '../../types';
@@ -208,6 +209,7 @@ function OrderForm({ order }: { order?: Order }) {
   }, [order, upcomingFlyers, allFlyers, savedKg]);
 
   const [showNewCustomer, setShowNewCustomer] = useState(false);
+  const [showCategories, setShowCategories] = useState(false);
 
   // The default category we slot into new item rows. Prefer "Other" by name
   // (the seeded catch-all) and fall back to the first alphabetical category
@@ -681,6 +683,13 @@ function OrderForm({ order }: { order?: Order }) {
                           </Select>
                         )}
                       />
+                      <button
+                        type="button"
+                        onClick={() => setShowCategories(true)}
+                        className="py-1.5 text-xs font-medium text-primary hover:underline"
+                      >
+                        + Add or remove categories
+                      </button>
                       {isUntouchedOther && (
                         <p className="mt-1 text-[11px] italic text-muted-foreground">
                           Default — change if a specific category fits
@@ -1389,6 +1398,20 @@ function OrderForm({ order }: { order?: Order }) {
               {update.isPending ? 'Saving…' : 'Save anyway'}
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Kept outside the order <form>: React submit events bubble through
+          portals, so saving a category in there would submit the order. */}
+      <Dialog open={showCategories} onOpenChange={setShowCategories}>
+        <DialogContent className="max-h-[85svh] overflow-y-auto" aria-describedby={undefined}>
+          <DialogTitle className="sr-only">Categories</DialogTitle>
+          <div className="pt-4">
+            <CategoriesPage />
+          </div>
+          <Button type="button" variant="outline" onClick={() => setShowCategories(false)}>
+            Back to order
+          </Button>
         </DialogContent>
       </Dialog>
 

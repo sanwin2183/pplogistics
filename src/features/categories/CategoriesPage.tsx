@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Plus, Tags, Pencil, Trash2, Ban } from 'lucide-react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -100,8 +100,11 @@ function CategoryRow({ category, onEdit }: { category: Category; onEdit: () => v
           size="icon-sm"
           aria-label="Delete"
           onClick={() => {
-            if (!confirm(`Delete category "${category.name}"?`)) return;
-            del.mutate(category.id, { onSuccess: () => toast.success('Category deleted') });
+            if (!confirm(`Delete category "${category.name}"? Existing orders keep it.`)) return;
+            del.mutate(category.id, {
+              onSuccess: () => toast.success('Category deleted'),
+              onError: (e) => toast.error(e instanceof Error ? e.message : 'Delete failed'),
+            });
           }}
         >
           <Trash2 />
@@ -143,11 +146,21 @@ function CategoryDialog({
       : { name: '', defaultRatePerKg: 0, isProhibited: false, notes: '' },
   });
 
-  // Re-seed form when switching between edit and create modes.
-  const formKey = category?.id ?? 'new';
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  // eslint-disable-next-line @typescript-eslint/no-unused-expressions
-  formKey;
+  // The dialog stays mounted, so load the chosen category's values each time
+  // it opens. Without this, Edit showed an empty form and saved rate 0.
+  useEffect(() => {
+    if (!open) return;
+    reset(
+      category
+        ? {
+            name: category.name,
+            defaultRatePerKg: category.defaultRatePerKg,
+            isProhibited: category.isProhibited ?? false,
+            notes: category.notes ?? '',
+          }
+        : { name: '', defaultRatePerKg: 0, isProhibited: false, notes: '' },
+    );
+  }, [open, category, reset]);
 
   const onSubmit = handleSubmit(async (data) => {
     try {
